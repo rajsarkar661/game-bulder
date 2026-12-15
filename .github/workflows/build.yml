@@ -1,0 +1,111 @@
+name: Build App
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.repository.private && github.ref_name == github.event.repository.default_branch
+    outputs:
+      temporary: ${{ steps.transfer.outputs.artifact-id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Read app.json and unpack game
+        run: python3 builder/source.py
+      - name: Build web game and Capacitor project
+        run: node builder/prepare.mjs
+      - name: Apply app settings and launcher icon
+        run: |
+          python3 -m venv "$RUNNER_TEMP/images"
+          if [ -f icon.png ]; then "$RUNNER_TEMP/images/bin/pip" install Pillow; fi
+          "$RUNNER_TEMP/images/bin/python" builder/android.py
+      - name: Build release files
+        run: |
+          cd "$RUNNER_TEMP/wrapper/android"
+          bash gradlew --no-daemon assembleRelease bundleRelease
+          mkdir "$RUNNER_TEMP/transfer"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/transfer/input.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/transfer/input.aab"
+      - uses: actions/upload-artifact@v4
+        id: transfer
+        with:
+          name: temporary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/transfer
+          retention-days: 1
+          if-no-files-found: error
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency: android-release-key
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /keystore/
+            /builder/
+            /app.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.temporary }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/transfer
+      - name: Prepare private signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: bash builder/key.sh
+      - name: Sign and verify both files
+        env:
+          PASS: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          trap 'rm -f release.p12' EXIT
+          jarsigner -storetype PKCS12 -keystore release.p12 -storepass:env PASS -keypass:env PASS -signedjar app-release.aab transfer/input.aab upload
+          jarsigner -verify app-release.aab
+          tool=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "$tool" sign --ks release.p12 --ks-type PKCS12 --ks-key-alias upload --ks-pass env:PASS --key-pass env:PASS --out app-release.apk transfer/input.apk
+          "$tool" verify app-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
+          path: ${{ runner.temp }}/app-release.apk
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release-aab
+          path: ${{ runner.temp }}/app-release.aab
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signing-key-backup
+          path: |
+            keystore/release.p12
+            keystore/key-info.json
+          include-hidden-files: false
+          overwrite: true
+      - name: Remove unsigned transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/${{ needs.build.outputs.temporary }}"

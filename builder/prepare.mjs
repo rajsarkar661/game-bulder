@@ -29,7 +29,7 @@ if (exists(src,'package.json')) {
   www=['dist','build','out'].map(x=>path.join(src,x)).find(x=>exists(x,'index.html'));
   if (!www) throw Error('Missing index.html in dist, build or out');
 }
-fs.cpSync(www,path.join(app,'www'),{recursive:true,filter:f=>!path.basename(f).startsWith('.') && !['node_modules','UPLOAD-HERE.txt'].includes(path.basename(f))});
+fs.cpSync(www,path.join(app,'www'),{recursive:true,filter:f=>!path.basename(f).startsWith('.') && !['node_modules','PUT_GAME_FILES_HERE.md'].includes(path.basename(f))});
 if (!exists(app,'www/index.html')) throw Error('Missing game entry');
 fs.writeFileSync(path.join(app,'package.json'),JSON.stringify({
   name:'game-app',private:true,version:'1.0.0',
