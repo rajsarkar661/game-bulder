@@ -100,19 +100,19 @@ jobs:
                   node.text='"'+title+'"'
           tree.write(f,encoding='utf-8',xml_declaration=True)
       - name: Install icon tools
-        if: hashFiles('icon.png/*.png') != ''
+        if: hashFiles('app-icon/*.png', 'icon.png/*.png') != ''
         run: python3 -m pip install Pillow
       - name: Apply launcher icon
         shell: python
         run: |
           from pathlib import Path
           import os
-          files=list(Path('icon.png').glob('*.png'))
+          files=list(Path('app-icon').glob('*.png')) or list(Path('icon.png').glob('*.png'))
           if not files:
               print('No PNG uploaded. Keeping default icon.')
               raise SystemExit(0)
           from PIL import Image,ImageOps,ImageDraw,ImageChops
-          if len(files)!=1: raise SystemExit('Keep one PNG in icon.png/')
+          if len(files)!=1: raise SystemExit('Keep one PNG in the selected icon folder')
           with Image.open(files[0],formats=['PNG']) as source:
               im=ImageOps.pad(source.convert('RGBA'),(1024,1024),color='white')
           res=Path(os.environ['RUNNER_TEMP'])/'wrapper/android/app/src/main/res'

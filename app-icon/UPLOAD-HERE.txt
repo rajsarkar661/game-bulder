@@ -1,0 +1,1 @@
+Upload one square PNG named icon.png here. This folder takes priority over icon.png/.
