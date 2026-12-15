@@ -1,1 +1,1 @@
-com.rajsarkar.colourbusrush
+com.example.mygame

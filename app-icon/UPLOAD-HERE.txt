@@ -1,1 +1,1 @@
-Upload one square PNG named icon.png here. This folder takes priority over icon.png/.
+Upload one square icon.png here. 1024 x 1024 recommended.

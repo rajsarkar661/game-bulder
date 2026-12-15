@@ -13,7 +13,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -49,35 +49,18 @@ jobs:
               if hits: break
           check(hits, 'Missing package.json or index.html')
           src = min(hits,key=lambda p:len(p.parts))
+          if not archives:
+              import shutil
+              shutil.copytree(src,temp/'source',ignore=shutil.ignore_patterns('node_modules','.git'))
+              src=temp/'source'
           check('\n' not in str(src) and '\r' not in str(src),'Invalid path')
           (temp/'project-path').write_text(str(src))
           wrapper = temp/'wrapper'
           wrapper.mkdir()
           (wrapper/'capacitor.config.json').write_text(json.dumps(dict(appId=pkg,appName='GameApp',webDir='www')))
           (temp/'version-code').write_text(str(code))
-      - name: Build web files
-        run: |
-          set -eu
-          cd "$(cat "$RUNNER_TEMP/project-path")"
-          out="$RUNNER_TEMP/wrapper/www"
-          if [ -f package.json ]; then
-            if [ -f package-lock.json ]; then npm ci; else npm install; fi
-            npm run build
-            for d in dist build out; do
-              if [ -f "$d/index.html" ]; then cp -R "$d" "$out"; break; fi
-            done
-          else
-            mkdir "$out"
-            rsync -a --exclude='.*' --exclude='UPLOAD-HERE.txt' --exclude='node_modules' ./ "$out/"
-          fi
-          test -f "$out/index.html" || { echo "Missing dist, build or out/index.html"; exit 1; }
-      - name: Create Android project
-        run: |
-          cd "$RUNNER_TEMP/wrapper"
-          npm init -y
-          npm install @capacitor/core@8 @capacitor/android@8 @capacitor/cli@8
-          npx cap add android
-          npx cap sync android
+      - name: Build game and Android project
+        run: node builder/prepare.mjs
       - name: Set app name and version
         shell: python
         run: |
@@ -100,14 +83,17 @@ jobs:
                   node.text='"'+title+'"'
           tree.write(f,encoding='utf-8',xml_declaration=True)
       - name: Install icon tools
-        if: hashFiles('app-icon/*.png', 'icon.png/*.png') != ''
-        run: python3 -m pip install Pillow
+        if: hashFiles('app-icon/*.png') != ''
+        run: |
+          python3 -m venv "$RUNNER_TEMP/images"
+          "$RUNNER_TEMP/images/bin/pip" install Pillow
+          echo "$RUNNER_TEMP/images/bin" >> "$GITHUB_PATH"
       - name: Apply launcher icon
         shell: python
         run: |
           from pathlib import Path
           import os
-          files=list(Path('app-icon').glob('*.png')) or list(Path('icon.png').glob('*.png'))
+          files=list(Path('app-icon').glob('*.png'))
           if not files:
               print('No PNG uploaded. Keeping default icon.')
               raise SystemExit(0)
@@ -137,9 +123,10 @@ jobs:
       - name: Build APK and AAB
         run: |
           cd "$RUNNER_TEMP/wrapper/android"
-          bash gradlew --no-daemon assembleDebug bundleRelease
+          bash gradlew --no-daemon assembleDebug assembleRelease bundleRelease
           mkdir "$RUNNER_TEMP/results"
           cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/results/test.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/results/unsigned.apk"
           cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/results/unsigned.aab"
       - uses: actions/upload-artifact@v4
         with:
@@ -213,6 +200,10 @@ jobs:
           if [[ -z "$OLD" ]]; then export STORE_PASS="$PASS" KEY_PASS="$PASS" ALIAS=upload; fi
           jarsigner -keystore key -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar signed.aab input/unsigned.aab "$ALIAS"
           jarsigner -verify signed.aab
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -n "$tools"
+          "$tools" sign --ks key --ks-key-alias "$ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out signed.apk input/unsigned.apk
+          "$tools" verify signed.apk
           echo "signed=true" >> "$GITHUB_OUTPUT"
         id: signing
       - uses: actions/upload-artifact@v4
@@ -220,3 +211,10 @@ jobs:
         with:
           name: Signed-AAB-${{ github.run_number }}
           path: ${{ runner.temp }}/signed.aab
+
+
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.signed == 'true'
+        with:
+          name: Signed-APK-${{ github.run_number }}
+          path: ${{ runner.temp }}/signed.apk
