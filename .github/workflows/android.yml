@@ -1,0 +1,138 @@
+name: Build Android
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Find AI Studio project
+        shell: python
+        run: |
+          import os, re, zipfile, json
+          from pathlib import Path
+          root = Path.cwd()/'game code'
+          details = Path.cwd()/'app details'
+          def read(key):
+              return (details/(key+'.txt')).read_text(encoding='utf-8-sig').strip()
+          temp = Path(os.environ['RUNNER_TEMP'])
+          name, pkg, raw = map(read, ('app name','package name','version code'))
+          def check(ok, msg):
+              if not ok: raise SystemExit(msg)
+          check(name and name.isprintable(), 'Check app name.txt')
+          check(re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+',pkg), 'Check package name.txt')
+          check(re.fullmatch(r'[1-9][0-9]{0,9}',raw) and int(raw)<=2100000000,'Use an integer from 1 to 2100000000 in version code.txt')
+          code=int(raw)
+          (temp/'title').write_text(name)
+          (temp/'version-name').write_text(f'1.0.{code-1}')
+          archives = [p for p in root.iterdir() if p.is_file() and p.suffix.lower()=='.zip']
+          check(len(archives)<=1, 'Keep only one ZIP in game code')
+          if archives:
+              root = temp/'source'
+              with zipfile.ZipFile(archives[0]) as z:
+                  check(sum(i.file_size for i in z.infolist()) < 2000000000,'ZIP too large')
+                  z.extractall(root)
+          for file in ('package.json','index.html'):
+              hits = [p.parent for p in root.rglob(file) if not set(p.relative_to(root).parts) & {'.git','.github','node_modules','__MACOSX','android'}]
+              if hits: break
+          check(hits, 'Missing package.json or index.html')
+          src = min(hits,key=lambda p:len(p.parts))
+          check('\n' not in str(src) and '\r' not in str(src),'Invalid path')
+          (temp/'project-path').write_text(str(src))
+          wrapper = temp/'wrapper'
+          wrapper.mkdir()
+          (wrapper/'capacitor.config.json').write_text(json.dumps(dict(appId=pkg,appName='GameApp',webDir='www')))
+          (temp/'version-code').write_text(str(code))
+      - name: Build web files
+        run: |
+          set -eu
+          cd "$(cat "$RUNNER_TEMP/project-path")"
+          out="$RUNNER_TEMP/wrapper/www"
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            npm run build
+            for d in dist build out; do
+              if [ -f "$d/index.html" ]; then cp -R "$d" "$out"; break; fi
+            done
+          else
+            mkdir "$out"
+            rsync -a --exclude='.*' --exclude='UPLOAD-HERE.txt' --exclude='node_modules' ./ "$out/"
+          fi
+          test -f "$out/index.html" || { echo "Missing dist, build or out/index.html"; exit 1; }
+      - name: Create Android project
+        run: |
+          cd "$RUNNER_TEMP/wrapper"
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/android@8 @capacitor/cli@8
+          npx cap add android
+          npx cap sync android
+      - name: Set app name and version
+        shell: python
+        run: |
+          import os,re,xml.etree.ElementTree as ET
+          from pathlib import Path
+          temp=Path(os.environ['RUNNER_TEMP'])
+          app=temp/'wrapper/android/app'
+          f=app/'build.gradle'
+          s=f.read_text()
+          for key,val in [('versionCode',(temp/'version-code').read_text()),('versionName','"'+(temp/'version-name').read_text()+'"')]:
+              s,n=re.subn(r'(?m)^(\s*'+key+r'\s+)(?:=\s*)?.+$',lambda m:m[1]+val,s)
+              if n!=1: raise SystemExit('Cannot set '+key)
+          f.write_text(s)
+          f=app/'src/main/res/values/strings.xml'
+          tree=ET.parse(f)
+          title=(temp/'title').read_text().replace(chr(92),chr(92)*2).replace('"',chr(92)+'"')
+          for node in tree.findall('string'):
+              if node.get('name') in ('app_name','title_activity_main'):
+                  node.set('formatted','false')
+                  node.text='"'+title+'"'
+          tree.write(f,encoding='utf-8',xml_declaration=True)
+      - name: Build APK and AAB
+        run: |
+          cd "$RUNNER_TEMP/wrapper/android"
+          bash gradlew --no-daemon assembleDebug bundleRelease
+          mkdir "$RUNNER_TEMP/results"
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/results/test.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/results/unsigned.aab"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-${{ github.run_number }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Android-${{ github.run_number }}
+      - name: Sign when upload key is configured
+        env:
+          KEY: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$KEY" ]; then echo "No upload key. Using unsigned bundle."; exit 0; fi
+          file="$RUNNER_TEMP/upload.jks"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$KEY" | base64 --decode > "$file"
+          jarsigner -keystore "$file" -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar signed.aab unsigned.aab "$ALIAS"
+          jarsigner -verify signed.aab
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('signed.aab') != ''
+        with:
+          name: Signed-AAB-${{ github.run_number }}
+          path: signed.aab
