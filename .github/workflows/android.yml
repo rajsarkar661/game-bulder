@@ -99,6 +99,41 @@ jobs:
                   node.set('formatted','false')
                   node.text='"'+title+'"'
           tree.write(f,encoding='utf-8',xml_declaration=True)
+      - name: Install icon tools
+        if: hashFiles('icon.png/*.png') != ''
+        run: python3 -m pip install Pillow
+      - name: Apply launcher icon
+        shell: python
+        run: |
+          from pathlib import Path
+          import os
+          files=list(Path('icon.png').glob('*.png'))
+          if not files:
+              print('No PNG uploaded. Keeping default icon.')
+              raise SystemExit(0)
+          from PIL import Image,ImageOps,ImageDraw,ImageChops
+          if len(files)!=1: raise SystemExit('Keep one PNG in icon.png/')
+          with Image.open(files[0],formats=['PNG']) as source:
+              im=ImageOps.pad(source.convert('RGBA'),(1024,1024),color='white')
+          res=Path(os.environ['RUNNER_TEMP'])/'wrapper/android/app/src/main/res'
+          for density,size in zip(['mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi'],[48,72,96,144,192]):
+              folder=res/('mipmap-'+density)
+              folder.mkdir(exist_ok=True,parents=True)
+              for old in folder.glob('ic_launcher*.webp'): old.unlink()
+              icon=im.resize((size,size),Image.Resampling.LANCZOS)
+              icon.save(folder/'ic_launcher.png')
+              mask=Image.new('L',icon.size)
+              ImageDraw.Draw(mask).ellipse((0,0,size-1,size-1),fill=255)
+              icon.putalpha(ImageChops.multiply(icon.getchannel("A"),mask))
+              icon.save(folder/'ic_launcher_round.png')
+              canvas=Image.new('RGBA',(size*9//4,)*2)
+              w=size*11//8
+              canvas.paste(im.resize((w,w),Image.Resampling.LANCZOS),((canvas.width-w)//2,)*2)
+              canvas.save(folder/'ic_launcher_foreground.png')
+          adaptive=res/'mipmap-anydpi-v26'
+          adaptive.mkdir(exist_ok=True)
+          for n in ('ic_launcher','ic_launcher_round'):
+              (adaptive/(n+'.xml')).write_text('<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@android:color/white"/><foreground android:drawable="@mipmap/ic_launcher_foreground"/></adaptive-icon>')
       - name: Build APK and AAB
         run: |
           cd "$RUNNER_TEMP/wrapper/android"
@@ -113,26 +148,75 @@ jobs:
           if-no-files-found: error
   sign:
     needs: build
+    if: github.ref == 'refs/heads/main'
+    concurrency: android-upload-key
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          sparse-checkout: |
+            /signing-backup/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - uses: actions/download-artifact@v4
         with:
           name: Android-${{ github.run_number }}
-      - name: Sign when upload key is configured
+          path: ${{ runner.temp }}/input
+      - name: Prepare upload key
         env:
-          KEY: ${{ secrets.KEYSTORE_BASE64 }}
+          PASS: ${{ secrets.SIGNING_PASSWORD }}
+          OLD: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "$OLD" ]]; then
+            printf '%s' "$OLD" | base64 -d > "$RUNNER_TEMP/key"
+            exit 0
+          fi
+          if [[ -z "$PASS" ]]; then
+            echo "::notice::Test build only. Set SIGNING_PASSWORD for new apps."
+            exit 0
+          fi
+          [[ ${#PASS} -ge 20 && "$PASS" =~ ^[!-~]+$ ]] || { echo "Use 20+ printable ASCII characters without spaces"; exit 1; }
+          key="$RUNNER_TEMP/key"
+          backup=signing-backup/upload.jks.enc
+          if [[ -f "$backup" ]]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:PASS -in "$backup" -out "$key"
+          else
+            if git log -1 --format=%H -- "$backup" | grep -q .; then echo "Restore missing key backup"; exit 1; fi
+            mkdir -p signing-backup
+            keytool -genkeypair -storetype JKS -keystore "$key" -storepass:env PASS -keypass:env PASS -alias upload -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Android Upload"
+            openssl enc -aes-256-cbc -salt -pbkdf2 -iter 600000 -pass env:PASS -in "$key" -out "$backup"
+            git add -- "$backup"
+            git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m 'Save encrypted Android upload key backup' -- "$backup"
+            git push origin HEAD:main
+          fi
+      - name: Sign and verify AAB
+        env:
+          PASS: ${{ secrets.SIGNING_PASSWORD }}
+          OLD: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.STORE_PASSWORD }}
           KEY_PASS: ${{ secrets.KEY_PASSWORD }}
           ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -z "$KEY" ]; then echo "No upload key. Using unsigned bundle."; exit 0; fi
-          file="$RUNNER_TEMP/upload.jks"
-          trap 'rm -f "$file"' EXIT
-          printf '%s' "$KEY" | base64 --decode > "$file"
-          jarsigner -keystore "$file" -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar signed.aab unsigned.aab "$ALIAS"
+          set -eu
+          cd "$RUNNER_TEMP"
+          if [[ ! -f key ]]; then exit 0; fi
+          trap 'rm -f key' EXIT
+          if [[ -z "$OLD" ]]; then export STORE_PASS="$PASS" KEY_PASS="$PASS" ALIAS=upload; fi
+          jarsigner -keystore key -storepass:env STORE_PASS -keypass:env KEY_PASS -signedjar signed.aab input/unsigned.aab "$ALIAS"
           jarsigner -verify signed.aab
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+        id: signing
       - uses: actions/upload-artifact@v4
-        if: hashFiles('signed.aab') != ''
+        if: steps.signing.outputs.signed == 'true'
         with:
           name: Signed-AAB-${{ github.run_number }}
-          path: signed.aab
+          path: ${{ runner.temp }}/signed.aab
